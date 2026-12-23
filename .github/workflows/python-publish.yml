@@ -73,7 +73,7 @@ jobs:
 
     environment:
       name: pypi
-      url: https://pypi.org/p/parsehub
+      url: https://pypi.org/p/parsehubyd
 
     steps:
       - name: Retrieve release distributions
