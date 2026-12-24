@@ -1,11 +1,13 @@
 import re
+from collections.abc import Awaitable, Callable
 
 from ...provider_api.niconico import NicoSeiga, SeigaIllust, seiga_page_url
 from ...types import AnyParseResult, ImageParseResult, ImageRef
 from ...types.platform import Platform
 from ...utils.fallback import FallbackStage
+from ...utils.helpers import SecretCookie
 from ..base.base import BaseParser
-from ..base.ytdlp import YtParser
+from ..base.ytdlp import YtParser, YtVideoParseResult
 from .youtube import YtbParse
 
 _ID_BOUNDARY = r"(?=$|[/?#])"
@@ -46,30 +48,44 @@ class NiconicoParse(BaseParser):
     async def _do_parse(self, raw_url: str) -> AnyParseResult:
         if m := re.match(SEIGA_PATTERN, raw_url):
             return await self._parse_seiga(m["image_id"])
-        return await NiconicoYtParse(proxy=self.proxy, cookie=self.cookie)._do_parse(raw_url)
+        return await self._parse_video(raw_url)
+
+    async def _parse_video(self, raw_url: str) -> YtVideoParseResult:
+        def ytdlp(cookie: SecretCookie) -> Callable[[], Awaitable[YtVideoParseResult]]:
+            return lambda: NiconicoYtParse(proxy=self.proxy, cookie=cookie)._do_parse(raw_url)
+
+        if not self.cookie:
+            return await ytdlp(self.cookie)()
+        # cookie 失效时 yt-dlp 直接报错而不是降级为游客, 这里改用游客再试一次;
+        # 带 cookie 的失败记录让 bot 能判定 cookie 失效
+        return await self._fallback(
+            FallbackStage("登录", ytdlp(self.cookie), cookie=True),
+            FallbackStage("游客", ytdlp(SecretCookie())),
+        )
 
     async def _parse_seiga(self, image_id: str) -> ImageParseResult:
         api = NicoSeiga(proxy=self.proxy, cookie=self.cookie.get_value())
         illust = await api.get_illust(image_id)
 
-        async def original() -> tuple[str, bool]:
-            return await api.get_original_url(image_id), True
+        async def original() -> tuple[ImageRef, bool]:
+            image = await api.get_original(image_id)
+            return ImageRef(url=image.url, ext=image.ext), True
 
-        async def thumbnail() -> tuple[str, bool]:
-            return illust.thumb_url, False
+        async def thumbnail() -> tuple[ImageRef, bool]:
+            return ImageRef(url=illust.thumb_url), False
 
         if self.cookie:
             # 原图失败时记录为带 cookie 的回退错误, bot 据此判定 cookie 失效
-            image_url, is_original = await self._fallback(
+            photo, is_original = await self._fallback(
                 FallbackStage("原图", original, cookie=True),
                 FallbackStage("缩略图", thumbnail),
             )
         else:
-            image_url, is_original = await thumbnail()
+            photo, is_original = await thumbnail()
 
         return ImageParseResult(
             title=illust.title,
-            photo=[ImageRef(url=image_url)],
+            photo=[photo],
             content=self._seiga_content(illust, is_original),
         )
 

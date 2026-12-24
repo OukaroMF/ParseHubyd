@@ -52,12 +52,17 @@ def redirect(location: str) -> Callable[[httpx.Request], httpx.Response]:
 SEIGA_PAGE_URL = "https://seiga.nicovideo.jp/seiga/im10000000"
 SEIGA_SOURCE_URL = "https://seiga.nicovideo.jp/image/source/10000000"
 LOGIN_REDIRECT = "https://seiga.nicovideo.jp/login/redirect?next_url=%2Fseiga%2Fim10000000"
+ORIGINAL_URL = "https://lohas.nicoseiga.jp/priv/0123abcd/1798000000/10000000"
 
 
 class FakeYtDlp:
-    """替换 yt-dlp 元数据请求: 记录收到的参数, 返回固定的视频信息 JSON"""
+    """替换 yt-dlp 元数据请求: 记录收到的参数, 返回固定的视频信息 JSON
 
-    def __init__(self, info: dict[str, Any] | None = None) -> None:
+    reject_cookie: 带 cookie 时像真实 yt-dlp 遇到失效 session 那样报错
+    """
+
+    def __init__(self, info: dict[str, Any] | None = None, *, reject_cookie: bool = False) -> None:
+        self.reject_cookie = reject_cookie
         self.info = info or {
             "title": "新・豪血寺一族 -煩悩解放 - レッツゴー！陰陽師",
             "description": "レッツゴー！陰陽師（フルコーラスバージョン）",
@@ -74,6 +79,8 @@ class FakeYtDlp:
         self, url: str, cli_args: list[str], *, proxy: str | None = None, cookie_text: str | None = None
     ) -> dict[str, Any]:
         self.calls.append({"url": url, "proxy": proxy, "cookie_text": cookie_text})
+        if self.reject_cookie and cookie_text:
+            raise RuntimeError("ERROR: [niconico] sm9: Invalid session, re-login required")
         return self.info
 
 
@@ -164,6 +171,26 @@ class TestNiconicoVideo(unittest.IsolatedAsyncioTestCase):
         with patch(YTDLP_JSON_RUNNER, ytdlp), self.assertRaisesRegex(UnsupportedError, "直播"):
             await ParseHub().parse("https://www.nicovideo.jp/watch/sm9")
 
+    async def test_expired_cookie_falls_back_to_guest_parse(self):
+        ytdlp = FakeYtDlp(reject_cookie=True)
+        with patch(YTDLP_JSON_RUNNER, ytdlp):
+            result = await ParseHub().parse("https://www.nicovideo.jp/watch/sm9", cookie="user_session=expired")
+
+        self.assertIsInstance(result, VideoParseResult)
+        self.assertEqual(result.title, "新・豪血寺一族 -煩悩解放 - レッツゴー！陰陽師")
+        self.assertEqual([bool(c["cookie_text"]) for c in ytdlp.calls], [True, False])
+        # bot 依据带 cookie 的回退记录判定 cookie 失效并告警
+        self.assertEqual(len(result.fallback_errors), 1)
+        self.assertTrue(result.fallback_errors[0].cookie)
+        self.assertTrue(result.fallback_errors[0].error.cookie)
+
+    async def test_unavailable_video_with_cookie_is_not_retried_as_guest(self):
+        ytdlp = FakeYtDlp({**FakeYtDlp().info, "live_status": "is_live"})
+        with patch(YTDLP_JSON_RUNNER, ytdlp), self.assertRaises(UnsupportedError):
+            await ParseHub().parse("https://www.nicovideo.jp/watch/sm9", cookie="user_session=user_session_123_abc")
+
+        self.assertEqual(len(ytdlp.calls), 1)
+
 
 class TestNiconicoSeiga(unittest.IsolatedAsyncioTestCase):
     async def test_guest_gets_thumbnail_with_title_author_and_description(self):
@@ -194,22 +221,37 @@ class TestNiconicoSeiga(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("すやぁ・・・\n二行目もある", result.content)
 
-    async def test_logged_in_user_gets_original_image(self):
+    async def test_logged_in_user_gets_original_image_with_its_real_extension(self):
         site = FakeSeigaSite(
             {
                 SEIGA_PAGE_URL: page(GUEST_PAGE),
                 SEIGA_SOURCE_URL: redirect("https://lohas.nicoseiga.jp/o/0123abcd/1798000000/10000000"),
+                ORIGINAL_URL: lambda _: httpx.Response(200, headers={"Content-Type": "image/png"}),
             }
         )
         with site.patch():
             result = await ParseHub().parse("https://nico.ms/im10000000", cookie="user_session=user_session_123_abc")
 
-        self.assertEqual(
-            [m.url for m in result.media], ["https://lohas.nicoseiga.jp/priv/0123abcd/1798000000/10000000"]
-        )
+        self.assertEqual([m.url for m in result.media], [ORIGINAL_URL])
+        # 原图地址没有扩展名, 按 Content-Type 决定, 避免 png 存成 .jpg
+        self.assertEqual(result.media[0].ext, "png")
         self.assertNotIn("缩略图", result.content)
         source_request = next(r for r in site.requests if r.url.path == "/image/source/10000000")
         self.assertIn("user_session=user_session_123_abc", source_request.headers.get("cookie", ""))
+
+    async def test_original_is_kept_as_jpg_when_its_type_cannot_be_checked(self):
+        site = FakeSeigaSite(
+            {
+                SEIGA_PAGE_URL: page(GUEST_PAGE),
+                SEIGA_SOURCE_URL: redirect("https://lohas.nicoseiga.jp/o/0123abcd/1798000000/10000000"),
+                ORIGINAL_URL: lambda _: httpx.Response(503),
+            }
+        )
+        with site.patch():
+            result = await ParseHub().parse(SEIGA_PAGE_URL, cookie="user_session=user_session_123_abc")
+
+        self.assertEqual([(m.url, m.ext) for m in result.media], [(ORIGINAL_URL, "jpg")])
+        self.assertEqual(result.fallback_errors, [])
 
     async def test_expired_cookie_falls_back_to_thumbnail(self):
         site = FakeSeigaSite(

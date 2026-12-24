@@ -4,6 +4,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup, Tag
+from loguru import logger
 
 from ..errors import ContentUnavailableError, LoginRequiredError, ParseError
 from ..utils.helpers import UA
@@ -29,6 +30,13 @@ class SeigaIllust:
     """缩略图; 不登录也能获取"""
 
 
+@dataclass
+class SeigaOriginal:
+    url: str
+    ext: str
+    """地址里没有扩展名, 按 Content-Type 判断; 原图可能是 png / gif"""
+
+
 class NicoSeiga:
     def __init__(self, proxy: str | None = None, cookie: dict[str, str] | None = None):
         self.proxy = proxy
@@ -52,17 +60,17 @@ class NicoSeiga:
         response.raise_for_status()
         return self._parse_page(response.text)
 
-    async def get_original_url(self, image_id: str) -> str:
-        """原图地址: 原图入口会跳转到带签名的临时地址, 需要登录"""
+    async def get_original(self, image_id: str) -> SeigaOriginal:
+        """原图: 原图入口会跳转到带签名的临时地址, 需要登录"""
         async with self._client() as client:
             response = await client.get(f"{SEIGA_ROOT}/image/source/{image_id}")
-
-        if _redirects_to_login(response):
-            raise ParseError("Cookie 无效, 无法获取原图")
-        location = _redirect_location(response)
-        if location is None:
-            raise ParseError(f"获取原图地址失败: HTTP {response.status_code}")
-        return location.replace("/o/", "/priv/", 1)
+            if _redirects_to_login(response):
+                raise ParseError("Cookie 无效, 无法获取原图")
+            location = _redirect_location(response)
+            if location is None:
+                raise ParseError(f"获取原图地址失败: HTTP {response.status_code}")
+            url = location.replace("/o/", "/priv/", 1)
+            return SeigaOriginal(url=url, ext=await _image_ext(client, url))
 
     @staticmethod
     def _parse_page(html: str) -> SeigaIllust:
@@ -93,6 +101,22 @@ def _redirect_location(response: httpx.Response) -> str | None:
     if not response.is_redirect:
         return None
     return urljoin(str(response.url), response.headers["Location"])
+
+
+_IMAGE_EXTS = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+
+
+async def _image_ext(client: httpx.AsyncClient, url: str) -> str:
+    """查不到类型时按 jpg 处理: 不能因此让原图失败, 否则会被误判为 cookie 失效"""
+    try:
+        response = await client.head(url)
+    except httpx.HTTPError as e:
+        logger.debug(f"获取原图类型失败, 按 jpg 处理: {e}")
+        return "jpg"
+    if not response.is_success:
+        return "jpg"
+    content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    return _IMAGE_EXTS.get(content_type, "jpg")
 
 
 def _redirects_to_login(response: httpx.Response) -> bool:
